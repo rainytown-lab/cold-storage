@@ -19,7 +19,7 @@ const TYPES = {
            sizes: ['Upright, 23 cu ft', 'Upright, 49 cu ft (double door)', 'Undercounter, 5 cu ft', 'Chromatography fridge'] },
 };
 const TYPE_ORDER = ['ln2', '-80', '-20', '+4'];
-const API_VERSION = 19;   // must match API_VERSION in app.py
+const API_VERSION = 20;   // must match API_VERSION in app.py
 const LEVEL = { shelf: 'Shelf', rack: 'Rack', row: 'Row', box: 'Box', space: 'Loose space', bin: 'Container' };
 const LAYOUT_KEY = { shelf: 'shelves', rack: 'racks', row: 'rows', box: 'boxes' };
 // Levels per storage type. LN2 tanks have no shelves or rows: racks stand in the tank and
@@ -281,9 +281,37 @@ document.addEventListener('click', e => {
     togglePiece(+piece.dataset.piece, piece.closest('[data-drop-parent]')?.dataset.dropParent ?? null);
     return;
   }
+  const spot = state.movingBox && e.target.closest('[data-move-target]');
+  if (spot && spot.closest('[data-dnd]')) {
+    e.preventDefault(); e.stopPropagation();
+    finishBoxMove(+spot.dataset.moveTarget, spot.classList.contains('is-empty'), spot.dataset.label);
+    return;
+  }
   const t = e.target.closest('[data-href]');
   if (t && !e.defaultPrevented) { e.preventDefault(); location.hash = t.dataset.href; }
 });
+/** Start moving a box: browse to where it should go, then click an empty box space, a box to swap with,
+ *  or "Put it here" in a loose space. */
+function startBoxMove(m, box) {
+  state.moving = null;
+  state.movingBox = { id: box.id, name: nodeLabel(box) };
+  renderBanner();
+  toast('Now go to where it should go');
+  refresh();
+}
+async function finishBoxMove(targetId, empty, label) {
+  const mv = state.movingBox;
+  if (!mv) return;
+  if (targetId === mv.id) { toast('That is the box you are moving — pick another spot', true); return; }
+  if (label && !empty && !(await confirmBox(`Swap ${mv.name} and ${label}?`,
+    `${label} holds tubes, so the two boxes trade places. Their tubes stay inside them.`, { okText: 'Swap them' }))) return;
+  const r = await attempt(() => api('POST', `/api/nodes/${mv.id}/relocate`, { target_id: targetId }));
+  if (!r) return;
+  state.movingBox = null;
+  renderBanner();
+  toast(`Moved — it's now ${r.label}`);
+  refresh();
+}
 
 // ------------------------------------------------------------------------ //
 // Drag & drop of racks / loose spaces between positions and shelves.
@@ -320,6 +348,12 @@ function dndTarget(x, y) {
   st.target = null;
   const el = document.elementFromPoint(x, y);
   if (!el) return;
+  if (st.isBox) {
+    // A box goes onto a box space (empty: it takes it; full: they swap) or into a loose space.
+    const t = el.closest('[data-box], [data-loose]');
+    if (t && t !== st.src && t.closest('[data-dnd]')) { t.classList.add('drop-swap'); st.target = { relocate: +(t.dataset.box || t.dataset.loose) }; }
+    return;
+  }
   // Only zones that hold the same kind of thing as where the drag started (rows → a rack, boxes → a row…).
   let zone = el.closest('[data-drop-parent]');
   while (zone && zone.dataset.accepts !== st.accepts) zone = zoneOf(zone);
@@ -362,6 +396,11 @@ function dndEnd(commit) {
   dndClear();
   if (!commit || !st.target) return;
   const t = st.target;
+  if (t.relocate != null) {
+    attempt(() => api('POST', `/api/nodes/${st.id}/relocate`, { target_id: t.relocate }))
+      .then(r => { if (r) toast(`Moved — it's now ${r.label}`); refresh(); });
+    return;
+  }
   if (st.group) {
     attempt(() => api('POST', '/api/nodes/place-many', { ids: st.group, parent_id: t.parent || null, before_id: t.before }))
       .then(r => { if (r) toast(r.renamed && r.renamed.length ? `Moved — renamed ${r.renamed.join(', ')} (names were taken there)` : `Moved ${st.group.length} together`); refresh(); });
@@ -386,7 +425,8 @@ document.addEventListener('pointerdown', e => {
   const zone = zoneOf(src);
   if (!zone) return;
   const touch = e.pointerType !== 'mouse';
-  dnd.st = { src, id: +src.dataset.drag, fromParent: +zone.dataset.dropParent, accepts: zone.dataset.accepts, x: e.clientX, y: e.clientY, touch, active: false, target: null };
+  dnd.st = { src, id: +src.dataset.drag, fromParent: +zone.dataset.dropParent, accepts: zone.dataset.accepts, x: e.clientX, y: e.clientY, touch, active: false, target: null,
+    isBox: !!src.dataset.box };
   if (touch) dnd.st.timer = setTimeout(() => { if (dnd.st && !dnd.st.active) { dndStart(); dndTarget(dnd.st.x, dnd.st.y); } }, 350);
 });
 document.addEventListener('pointermove', e => {
@@ -419,6 +459,16 @@ function serverOutdated() {
 }
 function renderBanner() {
   const b = $('#banner');
+  document.body.classList.toggle('moving-box', !!state.movingBox);
+  if (state.movingBox) {
+    b.hidden = false;
+    b.replaceChildren(
+      h('span', null, h('b', null, `Moving ${state.movingBox.name}. `),
+        'Go to where it should go and click an empty box space, or a box to swap with. For a loose space, open it and choose “Put it here”.'),
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'btn sm', onclick: () => { state.movingBox = null; renderBanner(); refresh(); } }, 'Cancel move'));
+    return;
+  }
   if (!state.moving) { b.hidden = true; return; }
   b.hidden = false;
   b.replaceChildren(
@@ -1101,7 +1151,8 @@ function shelfView(m, shelf) {
 }
 function boxTile(m, b, big = false) {
   const s = stats(m, b.id);
-  return h('div', { class: 'box-tile' + (big ? ' big' : '') + (nodeMatches(m, b.id) ? '' : ' dim'), 'data-href': nodeHref(m, b.id), 'data-drag': b.id,
+  return h('div', { class: 'box-tile' + (big ? ' big' : '') + (nodeMatches(m, b.id) ? '' : ' dim') + (s.used ? '' : ' is-empty') + (state.movingBox?.id === b.id ? ' is-moving' : ''),
+      'data-href': nodeHref(m, b.id), 'data-drag': b.id, 'data-box': b.id, 'data-move-target': b.id, 'data-label': nodeLabel(b),
       title: `${nodeLabel(b)} — ${s.used}/${s.cap} positions filled (${b.grid_rows}×${b.grid_cols})` },
     h('div', { class: 'lbl' }, h('span', null, shortLabel(nodeLabel(b)))),
     h('div', { class: 'tile-sub' }, `${s.used}/${s.cap}`),
@@ -1118,7 +1169,7 @@ function spaceSummary(m, sp) {
 /** A loose space standing where a box would be (in a row, or a tank rack). */
 function boxSpaceTile(m, sp, big = false) {
   const n = looseCount(m, sp.id);
-  return h('div', { class: 'box-tile space-box' + (big ? ' big' : ''), style: { '--w': String(sp.span || 1) }, 'data-href': nodeHref(m, sp.id), 'data-drag': sp.id,
+  return h('div', { class: 'box-tile space-box' + (big ? ' big' : ''), style: { '--w': String(sp.span || 1) }, 'data-href': nodeHref(m, sp.id), 'data-drag': sp.id, 'data-loose': sp.id,
       title: `${nodeLabel(sp)} — ${plural(n, 'loose item')}` },
     h('div', { class: 'lbl' }, h('span', null, shortLabel(nodeLabel(sp)))), h('div', { class: 'tile-sub' }, spaceSummary(m, sp)), ownerBar(sp));
 }
@@ -1126,7 +1177,7 @@ const boxPiece = (m, b, big) => b.level === 'space' ? boxSpaceTile(m, b, big) : 
 /** A loose space standing where a row would be (in a freezer rack): a dashed strip. */
 function rowSpaceStrip(m, sp) {
   const n = looseCount(m, sp.id);
-  return h('div', { class: 'rack-row space-row', style: { flexGrow: String(sp.span || 1) }, 'data-href': nodeHref(m, sp.id), 'data-drag': sp.id,
+  return h('div', { class: 'rack-row space-row', style: { flexGrow: String(sp.span || 1) }, 'data-href': nodeHref(m, sp.id), 'data-drag': sp.id, 'data-loose': sp.id,
       title: `${nodeLabel(sp)} — ${plural(n, 'loose item')}` },
     h('b', null, nodeLabel(sp)), h('span', { class: 'small' }, spaceSummary(m, sp)), ownerBar(sp));
 }
@@ -1151,7 +1202,8 @@ function spaceView(m, sp) {
       bins.length ? h('div', { class: 'bins', 'data-drop-parent': sp.id, 'data-accepts': 'space' }, bins.map(b => {
         if (b.level === 'box') {
           const n = (m.byBox.get(b.id) || []).length, cap = b.grid_rows * b.grid_cols;
-          return h('div', { class: 'bin-card', 'data-href': nodeHref(m, b.id), 'data-drag': b.id, title: `Open ${nodeLabel(b)} · drag to reorder` },
+          return h('div', { class: 'bin-card' + (n ? '' : ' is-empty') + (state.movingBox?.id === b.id ? ' is-moving' : ''), 'data-href': nodeHref(m, b.id), 'data-drag': b.id,
+              'data-box': b.id, 'data-move-target': b.id, 'data-label': nodeLabel(b), title: `Open ${nodeLabel(b)} · drag onto another box to swap` },
             h('div', { class: 'bin-head' }, h('span', { class: 'bin-kind' }, b.kind), h('b', null, nodeLabel(b)), h('span', { class: 'spacer' }),
               h('span', { class: 'small faint' }, `${b.grid_rows}×${b.grid_cols} · ${n}/${cap}`), ownerBar(b)),
             h('div', { class: 'bin-fill' }, h('i', { style: { width: `${cap ? Math.round(100 * n / cap) : 0}%` } })));
@@ -1166,6 +1218,8 @@ function spaceView(m, sp) {
       list.length ? (bins.length ? h('h3', { class: 'space-sub' }, 'Not in a container') : null) : null,
       list.map(it => itemCard(m, it)),
       h('div', { class: 'row' }, addHereButton(m, sp),
+        state.movingBox && !bins.some(x => x.id === state.movingBox.id)
+          ? h('button', { class: 'space-item add put-box', onclick: () => finishBoxMove(sp.id, true) }, `Put ${state.movingBox.name} here`) : null,
         h('button', { class: 'space-item add', onclick: () => addContainerDialog(m, sp) }, '+ Add container'))),
     h('p', { class: 'small faint', style: { marginTop: '8px' } },
       `${span} ${spanWord(m, sp.parent_id ? m.nodes.get(sp.parent_id).level : null, span)} · ${plural(bins.length, 'container')} · ${plural(looseCount(m, sp.id), 'item')}`));
@@ -1225,7 +1279,7 @@ function rackView(m, rack) {
     return h('div', null,
       h('div', { class: 'rack-frame row-frame tank-rack' }, h('div', { class: 'rack-row', 'data-drop-parent': rack.id, 'data-accepts': 'rack' },
         h('div', { class: 'row-boxes col' }, boxes.map(b => boxPiece(m, b, true))))),
-      h('p', { class: 'small faint', style: { marginTop: '8px' } }, 'Box 1 is at the top of the rack. Drag boxes and loose spaces to reorder them (long-press on a phone).'));
+      h('p', { class: 'small faint', style: { marginTop: '8px' } }, 'Box 1 is at the top of the rack. Drag a box onto an empty box to move it there, or onto another box to swap them (long-press on a phone).'));
   }
   const rowsN = kidsOf(m, rack.id);
   if (!rowsN.length) return h('div', { class: 'card empty-note' }, 'This rack has no rows yet — add rows from the panel.');
@@ -1239,14 +1293,14 @@ function rackView(m, rack) {
     return h('div', { class: 'rack-row' + (nodeMatches(m, r.id) ? '' : ' dim'), 'data-drop-parent': r.id, 'data-accepts': 'row', 'data-drag': r.id },
       h('div', { class: 'row-lbl', 'data-href': nodeHref(m, r.id), title: 'Open row' }, nodeLabel(r), h('small', null, `${s.used}/${s.cap}`)),
       h('div', { class: 'row-boxes' }, kids.map(b => boxPiece(m, b)), freeSlot(m, r, boxSlots - kids.reduce((a, b) => a + pieceWidth(b), 0))));
-  }), h('p', { class: 'small faint rack-hint' }, 'Drag rows by their label to reorder them, and boxes to move them along or between rows (long-press on a phone).'));
+  }), h('p', { class: 'small faint rack-hint' }, 'Drag rows by their label to reorder them. Drag a box onto an empty box to move it there, onto another box to swap them, or onto a loose space (long-press on a phone).'));
 }
 function rowView(m, row) {
   const boxes = kidsOf(m, row.id);
   if (!boxes.length) return h('div', { class: 'card empty-note' }, 'This row has no boxes yet — add boxes from the panel.');
   return h('div', null,
     h('div', { class: 'rack-frame row-frame' }, h('div', { class: 'rack-row', 'data-drop-parent': row.id, 'data-accepts': 'row' }, h('div', { class: 'row-boxes col' }, boxes.map(b => boxPiece(m, b, true))))),
-    h('p', { class: 'small faint', style: { marginTop: '8px' } }, 'Drag boxes and loose spaces to reorder them (long-press on a phone). Open the rack to drag one into another row.'));
+    h('p', { class: 'small faint', style: { marginTop: '8px' } }, 'Drag a box onto an empty box to move it there, or onto another box to swap them (long-press on a phone). To move a box further, open it and choose “Move box”.'));
 }
 
 // ---------- Box view ----------
@@ -1358,7 +1412,7 @@ async function paintPositionPanel(ui) {
     it.notes ? h('div', { class: 'pos-section' }, h('h3', null, 'Notes'), h('p', { style: { whiteSpace: 'pre-wrap', marginTop: '4px' } }, it.notes)) : null,
     h('div', { class: 'row pos-actions' },
       h('button', { class: 'btn sm', onclick: () => openItemForm({ item: it }) }, 'Edit'),
-      h('button', { class: 'btn sm', onclick: () => { state.boxSel.cells.clear(); state.moving = { id: it.id, name: it.name }; renderBanner(); toast('Pick the new spot'); refresh(); } }, 'Move'),
+      h('button', { class: 'btn sm', onclick: () => { state.boxSel.cells.clear(); state.movingBox = null; state.moving = { id: it.id, name: it.name }; renderBanner(); toast('Pick the new spot'); refresh(); } }, 'Move'),
       h('button', { class: 'btn sm danger', onclick: () => removeDialog([it], refresh) }, 'Remove…')),
     h('details', { class: 'pos-section' }, h('summary', null, `History (${it.history.length})`),
       h('ul', { class: 'feed' }, it.history.map(a => h('li', null,
@@ -1684,7 +1738,7 @@ function nodeSide(m, node) {
         node.level === 'space' ? h('button', { class: 'btn sm', onclick: () => convertNode(m, node) }, `Replace with ${LEVEL[kindHere(m, node)].toLowerCase()}`) : null,
         node.level === 'space' ? mergeButtons(m, node) : null,
         node.level === 'space' ? h('button', { class: 'btn sm', onclick: () => addContainerDialog(m, node) }, '+ Add container') : null,
-        node.level === 'box' ? h('button', { class: 'btn sm', onclick: () => moveBoxDialog(m, node) }, 'Move box…') : null,
+        node.level === 'box' ? h('button', { class: 'btn sm', onclick: () => startBoxMove(m, node) }, 'Move box') : null,
         node.level === 'box' ? h('a', { class: 'btn sm', href: `#/search?unit_id=${m.unit.id}&q=${encodeURIComponent('"' + chainOf(m, node.id).map(nodeLabel).join(' › ') + ' ›"')}` }, 'Search in box') : null,
         h('span', { class: 'spacer' }),
         h('button', { class: 'btn sm danger', onclick: () => deleteNode(m, node) }, `Delete ${LEVEL[node.level].toLowerCase()}`))),
@@ -1848,50 +1902,6 @@ function gridFields(d) {
     field('Box format', preset, null, 'span-all'),
     field('Box rows', rIn), field('Box columns', cIn),
     field('Position labels', style, null, 'span-all'));
-}
-/** Move a box, tubes and all, to a rack row (tank rack) or loose space in any storage unit. */
-async function moveBoxDialog(m, box) {
-  let units;
-  try { units = await api('GET', '/api/units'); } catch (e) { toast(e.message, true); return; }
-  const models = [];
-  for (const u of units) {
-    try { models.push(u.id === m.unit.id ? m : buildModel(await api('GET', `/api/units/${u.id}`))); } catch { /* skip */ }
-  }
-  const sel = h('select', { class: 'input', name: 'dest' });
-  for (const um of models) {
-    const holds = chainFor(um.unit.type)[chainFor(um.unit.type).indexOf('box') - 1];
-    const spots = [...um.nodes.values()].filter(n => (n.level === holds || n.level === 'space') && !(um === m && n.id === box.parent_id))
-      .map(n => ({ n, path: chainOf(um, n.id).map(nodeLabel).join(' › ') }))
-      .sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
-    if (!spots.length) continue;
-    sel.append(h('optgroup', { label: um.unit.name + (um === m ? ' (this one)' : '') },
-      spots.map(({ n, path }) => h('option', { value: n.id, 'data-space': n.level === 'space' ? '1' : null },
-        `${path}${n.level === 'space' ? '  (loose space)' : `  · ${plural(kidsOf(um, n.id).filter(k => k.level === 'box').length, 'box')}`}`))));
-  }
-  const n = (m.byBox.get(box.id) || []).length;
-  const note = h('p', { class: 'small muted' });
-  const err = h('p', { class: 'error' });
-  const describe = () => {
-    const opt = sel.selectedOptions[0];
-    note.textContent = !opt ? 'There is nowhere else to put it yet.' : opt.dataset.space
-      ? `It becomes a ${box.kind || 'Box'} container in that loose space, keeping its ${box.grid_rows}×${box.grid_cols} grid.`
-      : `It joins the boxes there, keeping its ${box.grid_rows}×${box.grid_cols} grid.`;
-  };
-  sel.addEventListener('change', describe);
-  describe();
-  const go = async () => {
-    if (!sel.value) return;
-    try {
-      const r = await api('POST', `/api/nodes/${box.id}/relocate`, { parent_id: +sel.value });
-      close();
-      toast(`Moved — now ${r.label}`);
-      location.hash = `#/unit/${r.unit_id}/n/${r.id}`;
-    } catch (x) { err.textContent = x.message; }
-  };
-  const close = openModal({ title: `Move ${nodeLabel(box)}`, body: h('div', { class: 'stack' },
-      h('p', null, `${plural(n, 'tube')} move with it and keep their positions and history.`),
-      field('Move to', sel), note, err),
-    foot: [h('button', { class: 'btn', onclick: () => close() }, 'Cancel'), h('button', { class: 'btn primary', onclick: go, disabled: !sel.value }, 'Move box')] });
 }
 async function deleteNode(m, node) {
   const s = stats(m, node.id);

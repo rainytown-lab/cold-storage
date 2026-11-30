@@ -60,7 +60,7 @@ SHELF_CHILDREN = ("rack", "space")   # things that sit side by side on a shelf
 MAX_SPAN = 30
 
 # Bump when the API changes, so an already-open page can tell the server needs a restart.
-API_VERSION = 19
+API_VERSION = 20
 LAYOUT_KEYS = {"shelf": "shelves", "rack": "racks", "row": "rows", "box": "boxes"}
 LAYOUT_MAX = {"shelves": 30, "racks": 30, "rows": 40, "boxes": 40}
 MAX_BOXES_PER_UNIT = 6000
@@ -1403,63 +1403,108 @@ def place_node(ctx):
     return {"ok": True, "renamed": renamed}
 
 
+def _box_kind_in(conn, parent):
+    """A box in a loose space is a container of a Box type; anywhere else it's a plain box."""
+    if parent["level"] != "space":
+        return None
+    row = conn.execute("SELECT name FROM container_types WHERE name LIKE '%box%' ORDER BY sort, id LIMIT 1").fetchone()
+    if row:
+        return row[0]
+    sort = conn.execute("SELECT COALESCE(MAX(sort), 0) + 1 FROM container_types").fetchone()[0]
+    conn.execute("INSERT INTO container_types (name, sort) VALUES ('Box', ?)", (sort,))
+    return "Box"
+
+
+def _custom_name(n):
+    """The box's own name, or None if it only had a numbered slot name like 'Box 3'."""
+    name = n["name"]
+    if not name or re.fullmatch(r"Box \d+", name) or (n["kind"] and re.fullmatch(rf"{re.escape(n['kind'])} \d+", name)):
+        return None
+    return name
+
+
 @route("POST", "/api/nodes/<id>/relocate")
 def relocate_box(ctx):
-    """Move a box, with its tubes, to any rack row (a tank rack for LN2) or loose space, in this or another
-    storage unit: {parent_id}. In a loose space it becomes a container of type Box; in a rack it's a plain box."""
+    """Move a box, tubes and all, in this or another storage unit: {target_id}.
+    - onto an empty box space: the box takes that spot (if it came from a rack, the empty box swaps over);
+    - onto a box that holds tubes: the two swap places;
+    - onto a row / tank rack: it takes the first empty box space there;
+    - onto a loose space: it becomes a Box container there, leaving an empty box behind in a rack."""
     conn, b = ctx["conn"], ctx["body"]
     nid = as_int(ctx["params"]["id"], "id")
     box = one(conn.execute("SELECT * FROM nodes WHERE id = ?", (nid,)))
     require(box and box["level"] == "box", "Only boxes can be moved this way")
-    dest_id = as_int(b.get("parent_id"), "Destination", allow_none=False)
-    dest = one(conn.execute("SELECT * FROM nodes WHERE id = ?", (dest_id,)))
-    require(dest, "Destination not found", 404)
-    chain = unit_chain(conn, dest["unit_id"])
-    holds_boxes = chain[chain.index("box") - 1]          # rows in a freezer, racks in a tank
-    require(dest["level"] in (holds_boxes, "space"),
-            f"A box can go into a {LEVEL_LABEL[holds_boxes].lower()} or a loose space")
-    require(dest_id != box["parent_id"], "It's already there")
-    src_unit, dst_unit = box["unit_id"], dest["unit_id"]
-    src_tree, dst_tree = Tree(conn, src_unit), Tree(conn, dst_unit)
-    old_where = " › ".join(src_tree.label(n) for n in src_tree.chain(box["parent_id"]))
-    old_label = src_tree.label(src_tree.nodes[nid])
-    # Neighbours on both sides keep their numbers, so their tubes' locations don't silently change.
-    _freeze_labels(conn, src_tree, {box["parent_id"]})
-    _freeze_labels(conn, dst_tree, {dest_id})
-    conn.execute("UPDATE nodes SET name = NULL WHERE id = ? AND name = ?", (nid, old_label)) if not box["name"] else None
-    if dest["level"] == "space":
-        kind = box["kind"]
-        if not kind:
-            row = conn.execute("SELECT name FROM container_types WHERE name LIKE '%box%' ORDER BY sort, id LIMIT 1").fetchone()
-            kind = row[0] if row else "Box"
-            if not row:
-                sort = conn.execute("SELECT COALESCE(MAX(sort), 0) + 1 FROM container_types").fetchone()[0]
-                conn.execute("INSERT INTO container_types (name, sort) VALUES (?, ?)", (kind, sort))
+    tid = as_int(b.get("target_id", b.get("parent_id")), "Destination", allow_none=False)
+    target = one(conn.execute("SELECT * FROM nodes WHERE id = ?", (tid,)))
+    require(target and tid != nid, "Pick another spot")
+    tchain = unit_chain(conn, target["unit_id"])
+    holds_boxes = tchain[tchain.index("box") - 1]          # rows in a freezer, racks in a tank
+    if target["level"] == holds_boxes:
+        free = [r for r in rows(conn.execute("SELECT * FROM nodes WHERE parent_id = ? AND level = 'box' ORDER BY position, id", (tid,)))
+                if _stored_under(conn, r["id"]) == 0 and r["id"] != nid]
+        tree = Tree(conn, target["unit_id"])
+        require(free, f"{tree.label(tree.nodes[tid])} has no empty box space — drop it onto a box to swap them")
+        target = free[0]
+    require(target["level"] in ("box", "space"), f"A box can go onto a box space or into a loose space")
+    if target["level"] == "space":
+        require(target["id"] != box["parent_id"], "It's already in that loose space")
+    src_parent = one(conn.execute("SELECT * FROM nodes WHERE id = ?", (box["parent_id"],)))
+    units = sorted({box["unit_id"], target["unit_id"]})
+    trees = {u: Tree(conn, u) for u in units}
+    label = lambda n: trees[n["unit_id"]].label(trees[n["unit_id"]].nodes[n["id"]])
+    where = lambda pid, u: " › ".join([trees[u].units[u]["name"]] + [trees[u].label(x) for x in trees[u].chain(pid)])
+    box_label, box_where = label(box), where(box["parent_id"], box["unit_id"])
+    tgt_label = label(target)
+    tgt_holder = target["parent_id"] if target["level"] == "box" else target["id"]
+    tgt_where = where(tgt_holder, target["unit_id"])
+    # Everything around both spots keeps its number, so other tubes' locations don't silently change.
+    for u in units:
+        _freeze_labels(conn, trees[u], {box["parent_id"], tgt_holder})
+    box_own, tgt_own = _custom_name(box), _custom_name(target)
+
+    def put(n, own, unit_id, parent, position, slot_label):
+        name = own or slot_label
+        if conn.execute("SELECT 1 FROM nodes WHERE parent_id = ? AND id != ? AND name = ?", (parent["id"], n["id"], name)).fetchone():
+            name = _free_name(conn, unit_id, parent["id"], re.sub(r" \d+$", "", name), n["id"])
+        kind = (n["kind"] or _box_kind_in(conn, parent)) if parent["level"] == "space" else None
+        conn.execute("UPDATE nodes SET unit_id = ?, parent_id = ?, position = ?, kind = ?, name = ? WHERE id = ?",
+                     (unit_id, parent["id"], position, kind, name, n["id"]))
+        conn.execute("UPDATE items SET unit_id = ? WHERE node_id = ?", (unit_id, n["id"]))
+        return name
+
+    n_tubes = _stored_under(conn, nid)
+    if target["level"] == "box":
+        tgt_parent = one(conn.execute("SELECT * FROM nodes WHERE id = ?", (target["parent_id"],)))
+        if _stored_under(conn, target["id"]) == 0 and src_parent["level"] == "space":
+            # An empty box space in a rack: the box simply takes it (a loose space needs no empty box left behind).
+            conn.execute("DELETE FROM nodes WHERE id = ?", (target["id"],))
+            now = put(box, box_own, target["unit_id"], tgt_parent, target["position"], tgt_label)
+            summary = f"Moved {box_label} ({n_tubes} tubes) from {box_where} into the empty {tgt_label} space in {tgt_where}"
+        else:
+            tgt_empty = _stored_under(conn, target["id"]) == 0
+            conn.execute("UPDATE nodes SET name = NULL WHERE id IN (?, ?)", (nid, target["id"]))   # they trade names
+            now = put(box, box_own, target["unit_id"], tgt_parent, target["position"], tgt_label)
+            other = put(target, tgt_own, box["unit_id"], src_parent, box["position"], box_label)
+            summary = (f"Swapped {box_label} ({n_tubes} tubes, in {box_where}) with "
+                       f"{tgt_label} ({'empty' if tgt_empty else 'in use'}, in {tgt_where})")
     else:
-        kind = None
-    pos = conn.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM nodes WHERE unit_id = ? AND parent_id = ?",
-                       (dst_unit, dest_id)).fetchone()[0]
-    conn.execute("UPDATE nodes SET unit_id = ?, parent_id = ?, position = ?, kind = ? WHERE id = ?",
-                 (dst_unit, dest_id, pos, kind, nid))
-    if src_unit != dst_unit:
-        conn.execute("UPDATE items SET unit_id = ? WHERE node_id = ?", (dst_unit, nid))
-    renamed = None
-    if box["name"] and conn.execute("SELECT 1 FROM nodes WHERE unit_id = ? AND parent_id = ? AND id != ? AND name = ?",
-                                    (dst_unit, dest_id, nid, box["name"])).fetchone():
-        renamed = _free_name(conn, dst_unit, dest_id, box["name"], nid)
-        conn.execute("UPDATE nodes SET name = ? WHERE id = ?", (renamed, nid))
-    new_tree = Tree(conn, dst_unit)
-    new_label = new_tree.label(new_tree.nodes[nid])
-    new_where = " › ".join(new_tree.label(n) for n in new_tree.chain(dest_id))
-    units = {u: conn.execute("SELECT name FROM units WHERE id = ?", (u,)).fetchone()[0] for u in {src_unit, dst_unit}}
-    summary = (f"Moved {old_label} ({conn.execute('SELECT COUNT(*) FROM items WHERE node_id = ? AND status = ?', (nid, 'stored')).fetchone()[0]} tubes)"
-               f" from {units[src_unit]} › {old_where} to {units[dst_unit]} › {new_where}"
-               + (f", now {new_label}" if new_label != old_label else ""))
-    log(ctx, "node.move", summary, unit_id=src_unit)
-    if dst_unit != src_unit:      # record the other unit's layout too, so one Undo puts both back
-        log(ctx, "node.move", f"Received {new_label} from {units[src_unit]} › {old_where} (into {new_where})", unit_id=dst_unit)
+        if src_parent["level"] != "space":
+            # Leaving a rack: an empty box keeps its spot, so the row still has the same box spaces.
+            conn.execute("INSERT INTO nodes (unit_id, parent_id, level, position, name, grid_rows, grid_cols, label_style)"
+                         " VALUES (?,?, 'box', ?, ?, ?, ?, ?)",
+                         (box["unit_id"], src_parent["id"], box["position"], box_label, box["grid_rows"], box["grid_cols"], box["label_style"]))
+        pos = conn.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM nodes WHERE parent_id = ?", (target["id"],)).fetchone()[0]
+        kind = box["kind"] or _box_kind_in(conn, target)
+        slot = box_own or _free_name(conn, target["unit_id"], target["id"], kind, nid)
+        now = put(box, box_own, target["unit_id"], target, pos, slot)
+        summary = f"Moved {box_label} ({n_tubes} tubes) from {box_where} into {tgt_where}"
+    if now != box_label:
+        summary += f" — it's now {now}"
+    log(ctx, "node.move", summary, unit_id=units[0])
+    if len(units) > 1:      # record the other unit's layout too, so one Undo puts both back
+        log(ctx, "node.move", f"(same move, seen from {trees[units[1]].units[units[1]]['name']})", unit_id=units[1])
     conn.commit()
-    return {"ok": True, "unit_id": dst_unit, "id": nid, "label": new_label}
+    return {"ok": True, "unit_id": target["unit_id"], "id": nid, "label": now}
 
 
 # --------------------------------------------------------------------------- #

@@ -38,10 +38,12 @@ under **Settings › People**, with a temporary password. Sign out from the top 
   A container can also have a grid of tube positions (9×9 by default, ticked
   automatically for Box types), so it works like a box in a rack: select, paste and
   bulk edit positions. The grid can be added or removed on its page while it's empty.
-- **Moving a box anywhere**: "Move box…" on a box's page sends it, tubes and all, to
-  a rack row (a rack in an LN₂ tank) or a loose space in any storage unit. In a loose
-  space it becomes a Box container; in a rack it joins the rack's boxes. One Undo
-  puts it back.
+- **Moving a box**: drag a box onto an empty box space to move it there, or onto
+  another box to swap them. To move it further (another rack, a loose space or another
+  storage unit), open the box, choose "Move box", go to the new spot and click an empty
+  box space (or a box to swap with), or open a loose space and choose "Put it here". A
+  box leaving a rack leaves an empty box behind, so rows keep their box spaces. One
+  Undo puts it back.
 - **Arranged tanks**: in a tank whose racks sit in fixed compartment slots,
   dragging a rack onto another rack swaps them, and dragging it onto an empty slot
   moves it there. The rack page has a matching Slot picker.

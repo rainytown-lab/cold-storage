@@ -745,3 +745,9 @@ h1 { font-size: 26px; font-weight: 750; }
 [hidden] { display: none !important; }
 .check { display: flex; align-items: center; gap: 8px; font-size: 14px; cursor: pointer; }
 .check .hint { font-size: 12px; color: var(--text-faint); }
+
+/* Moving a box: where it can go */
+.moving-box .box-tile.is-empty:not(.space-box), .moving-box .bin-card.is-empty { outline: 2px dashed var(--ok); outline-offset: 1px; }
+.moving-box .box-tile:not(.is-empty):not(.space-box), .moving-box .bin-card[data-box]:not(.is-empty) { outline: 2px dashed color-mix(in srgb, var(--warn) 70%, transparent); outline-offset: 1px; }
+.box-tile.is-moving, .bin-card.is-moving { opacity: .45; outline: none !important; }
+.put-box { border-color: var(--ok) !important; color: var(--ok); font-weight: 700; }
