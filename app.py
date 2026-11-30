@@ -60,7 +60,7 @@ SHELF_CHILDREN = ("rack", "space")   # things that sit side by side on a shelf
 MAX_SPAN = 30
 
 # Bump when the API changes, so an already-open page can tell the server needs a restart.
-API_VERSION = 18
+API_VERSION = 19
 LAYOUT_KEYS = {"shelf": "shelves", "rack": "racks", "row": "rows", "box": "boxes"}
 LAYOUT_MAX = {"shelves": 30, "racks": 30, "rows": 40, "boxes": 40}
 MAX_BOXES_PER_UNIT = 6000
@@ -1401,6 +1401,65 @@ def place_node(ctx):
         log(ctx, "node.edit", f"Renamed {label} to {renamed} (that name was taken on the new shelf)", unit_id=n["unit_id"])
     conn.commit()
     return {"ok": True, "renamed": renamed}
+
+
+@route("POST", "/api/nodes/<id>/relocate")
+def relocate_box(ctx):
+    """Move a box, with its tubes, to any rack row (a tank rack for LN2) or loose space, in this or another
+    storage unit: {parent_id}. In a loose space it becomes a container of type Box; in a rack it's a plain box."""
+    conn, b = ctx["conn"], ctx["body"]
+    nid = as_int(ctx["params"]["id"], "id")
+    box = one(conn.execute("SELECT * FROM nodes WHERE id = ?", (nid,)))
+    require(box and box["level"] == "box", "Only boxes can be moved this way")
+    dest_id = as_int(b.get("parent_id"), "Destination", allow_none=False)
+    dest = one(conn.execute("SELECT * FROM nodes WHERE id = ?", (dest_id,)))
+    require(dest, "Destination not found", 404)
+    chain = unit_chain(conn, dest["unit_id"])
+    holds_boxes = chain[chain.index("box") - 1]          # rows in a freezer, racks in a tank
+    require(dest["level"] in (holds_boxes, "space"),
+            f"A box can go into a {LEVEL_LABEL[holds_boxes].lower()} or a loose space")
+    require(dest_id != box["parent_id"], "It's already there")
+    src_unit, dst_unit = box["unit_id"], dest["unit_id"]
+    src_tree, dst_tree = Tree(conn, src_unit), Tree(conn, dst_unit)
+    old_where = " › ".join(src_tree.label(n) for n in src_tree.chain(box["parent_id"]))
+    old_label = src_tree.label(src_tree.nodes[nid])
+    # Neighbours on both sides keep their numbers, so their tubes' locations don't silently change.
+    _freeze_labels(conn, src_tree, {box["parent_id"]})
+    _freeze_labels(conn, dst_tree, {dest_id})
+    conn.execute("UPDATE nodes SET name = NULL WHERE id = ? AND name = ?", (nid, old_label)) if not box["name"] else None
+    if dest["level"] == "space":
+        kind = box["kind"]
+        if not kind:
+            row = conn.execute("SELECT name FROM container_types WHERE name LIKE '%box%' ORDER BY sort, id LIMIT 1").fetchone()
+            kind = row[0] if row else "Box"
+            if not row:
+                sort = conn.execute("SELECT COALESCE(MAX(sort), 0) + 1 FROM container_types").fetchone()[0]
+                conn.execute("INSERT INTO container_types (name, sort) VALUES (?, ?)", (kind, sort))
+    else:
+        kind = None
+    pos = conn.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM nodes WHERE unit_id = ? AND parent_id = ?",
+                       (dst_unit, dest_id)).fetchone()[0]
+    conn.execute("UPDATE nodes SET unit_id = ?, parent_id = ?, position = ?, kind = ? WHERE id = ?",
+                 (dst_unit, dest_id, pos, kind, nid))
+    if src_unit != dst_unit:
+        conn.execute("UPDATE items SET unit_id = ? WHERE node_id = ?", (dst_unit, nid))
+    renamed = None
+    if box["name"] and conn.execute("SELECT 1 FROM nodes WHERE unit_id = ? AND parent_id = ? AND id != ? AND name = ?",
+                                    (dst_unit, dest_id, nid, box["name"])).fetchone():
+        renamed = _free_name(conn, dst_unit, dest_id, box["name"], nid)
+        conn.execute("UPDATE nodes SET name = ? WHERE id = ?", (renamed, nid))
+    new_tree = Tree(conn, dst_unit)
+    new_label = new_tree.label(new_tree.nodes[nid])
+    new_where = " › ".join(new_tree.label(n) for n in new_tree.chain(dest_id))
+    units = {u: conn.execute("SELECT name FROM units WHERE id = ?", (u,)).fetchone()[0] for u in {src_unit, dst_unit}}
+    summary = (f"Moved {old_label} ({conn.execute('SELECT COUNT(*) FROM items WHERE node_id = ? AND status = ?', (nid, 'stored')).fetchone()[0]} tubes)"
+               f" from {units[src_unit]} › {old_where} to {units[dst_unit]} › {new_where}"
+               + (f", now {new_label}" if new_label != old_label else ""))
+    log(ctx, "node.move", summary, unit_id=src_unit)
+    if dst_unit != src_unit:      # record the other unit's layout too, so one Undo puts both back
+        log(ctx, "node.move", f"Received {new_label} from {units[src_unit]} › {old_where} (into {new_where})", unit_id=dst_unit)
+    conn.commit()
+    return {"ok": True, "unit_id": dst_unit, "id": nid, "label": new_label}
 
 
 # --------------------------------------------------------------------------- #

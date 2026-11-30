@@ -19,7 +19,7 @@ const TYPES = {
            sizes: ['Upright, 23 cu ft', 'Upright, 49 cu ft (double door)', 'Undercounter, 5 cu ft', 'Chromatography fridge'] },
 };
 const TYPE_ORDER = ['ln2', '-80', '-20', '+4'];
-const API_VERSION = 18;   // must match API_VERSION in app.py
+const API_VERSION = 19;   // must match API_VERSION in app.py
 const LEVEL = { shelf: 'Shelf', rack: 'Rack', row: 'Row', box: 'Box', space: 'Loose space', bin: 'Container' };
 const LAYOUT_KEY = { shelf: 'shelves', rack: 'racks', row: 'rows', box: 'boxes' };
 // Levels per storage type. LN2 tanks have no shelves or rows: racks stand in the tank and
@@ -1684,6 +1684,7 @@ function nodeSide(m, node) {
         node.level === 'space' ? h('button', { class: 'btn sm', onclick: () => convertNode(m, node) }, `Replace with ${LEVEL[kindHere(m, node)].toLowerCase()}`) : null,
         node.level === 'space' ? mergeButtons(m, node) : null,
         node.level === 'space' ? h('button', { class: 'btn sm', onclick: () => addContainerDialog(m, node) }, '+ Add container') : null,
+        node.level === 'box' ? h('button', { class: 'btn sm', onclick: () => moveBoxDialog(m, node) }, 'Move box…') : null,
         node.level === 'box' ? h('a', { class: 'btn sm', href: `#/search?unit_id=${m.unit.id}&q=${encodeURIComponent('"' + chainOf(m, node.id).map(nodeLabel).join(' › ') + ' ›"')}` }, 'Search in box') : null,
         h('span', { class: 'spacer' }),
         h('button', { class: 'btn sm danger', onclick: () => deleteNode(m, node) }, `Delete ${LEVEL[node.level].toLowerCase()}`))),
@@ -1847,6 +1848,50 @@ function gridFields(d) {
     field('Box format', preset, null, 'span-all'),
     field('Box rows', rIn), field('Box columns', cIn),
     field('Position labels', style, null, 'span-all'));
+}
+/** Move a box, tubes and all, to a rack row (tank rack) or loose space in any storage unit. */
+async function moveBoxDialog(m, box) {
+  let units;
+  try { units = await api('GET', '/api/units'); } catch (e) { toast(e.message, true); return; }
+  const models = [];
+  for (const u of units) {
+    try { models.push(u.id === m.unit.id ? m : buildModel(await api('GET', `/api/units/${u.id}`))); } catch { /* skip */ }
+  }
+  const sel = h('select', { class: 'input', name: 'dest' });
+  for (const um of models) {
+    const holds = chainFor(um.unit.type)[chainFor(um.unit.type).indexOf('box') - 1];
+    const spots = [...um.nodes.values()].filter(n => (n.level === holds || n.level === 'space') && !(um === m && n.id === box.parent_id))
+      .map(n => ({ n, path: chainOf(um, n.id).map(nodeLabel).join(' › ') }))
+      .sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
+    if (!spots.length) continue;
+    sel.append(h('optgroup', { label: um.unit.name + (um === m ? ' (this one)' : '') },
+      spots.map(({ n, path }) => h('option', { value: n.id, 'data-space': n.level === 'space' ? '1' : null },
+        `${path}${n.level === 'space' ? '  (loose space)' : `  · ${plural(kidsOf(um, n.id).filter(k => k.level === 'box').length, 'box')}`}`))));
+  }
+  const n = (m.byBox.get(box.id) || []).length;
+  const note = h('p', { class: 'small muted' });
+  const err = h('p', { class: 'error' });
+  const describe = () => {
+    const opt = sel.selectedOptions[0];
+    note.textContent = !opt ? 'There is nowhere else to put it yet.' : opt.dataset.space
+      ? `It becomes a ${box.kind || 'Box'} container in that loose space, keeping its ${box.grid_rows}×${box.grid_cols} grid.`
+      : `It joins the boxes there, keeping its ${box.grid_rows}×${box.grid_cols} grid.`;
+  };
+  sel.addEventListener('change', describe);
+  describe();
+  const go = async () => {
+    if (!sel.value) return;
+    try {
+      const r = await api('POST', `/api/nodes/${box.id}/relocate`, { parent_id: +sel.value });
+      close();
+      toast(`Moved — now ${r.label}`);
+      location.hash = `#/unit/${r.unit_id}/n/${r.id}`;
+    } catch (x) { err.textContent = x.message; }
+  };
+  const close = openModal({ title: `Move ${nodeLabel(box)}`, body: h('div', { class: 'stack' },
+      h('p', null, `${plural(n, 'tube')} move with it and keep their positions and history.`),
+      field('Move to', sel), note, err),
+    foot: [h('button', { class: 'btn', onclick: () => close() }, 'Cancel'), h('button', { class: 'btn primary', onclick: go, disabled: !sel.value }, 'Move box')] });
 }
 async function deleteNode(m, node) {
   const s = stats(m, node.id);
