@@ -19,7 +19,7 @@ const TYPES = {
            sizes: ['Upright, 23 cu ft', 'Upright, 49 cu ft (double door)', 'Undercounter, 5 cu ft', 'Chromatography fridge'] },
 };
 const TYPE_ORDER = ['ln2', '-80', '-20', '+4'];
-const API_VERSION = 17;   // must match API_VERSION in app.py
+const API_VERSION = 18;   // must match API_VERSION in app.py
 const LEVEL = { shelf: 'Shelf', rack: 'Rack', row: 'Row', box: 'Box', space: 'Loose space', bin: 'Container' };
 const LAYOUT_KEY = { shelf: 'shelves', rack: 'racks', row: 'rows', box: 'boxes' };
 // Levels per storage type. LN2 tanks have no shelves or rows: racks stand in the tank and
@@ -621,7 +621,7 @@ function buildModel(data) {
   for (const list of m.kids.values()) {
     list.sort((a, b) => a.position - b.position || a.id - b.id);
     const per = {};   // number per level: "Rack 3" ignores loose spaces between racks
-    for (const n of list) { const k = n.level === 'bin' ? 'bin:' + (n.kind || '') : n.level; n.index = per[k] = (per[k] ?? -1) + 1; }
+    for (const n of list) { const k = isContainer(n) ? 'bin:' + (n.kind || '') : n.level; n.index = per[k] = (per[k] ?? -1) + 1; }
   }
   for (const it of data.items) {
     if (it.pos_row == null) m.loose.push(it);
@@ -633,7 +633,9 @@ function buildModel(data) {
   return m;
 }
 const kidsOf = (m, id) => m.kids.get(id || 0) || [];
-const nodeLabel = n => n.name || `${n.level === 'bin' ? (n.kind || 'Container') : LEVEL[n.level]} ${n.index + 1}`;
+/** A container in a loose space: a plain one, or a box there with a position grid. */
+const isContainer = n => n.level === 'bin' || (n.level === 'box' && !!n.kind);
+const nodeLabel = n => n.name || `${isContainer(n) ? (n.kind || 'Container') : LEVEL[n.level]} ${n.index + 1}`;
 function chainOf(m, id) {
   const out = [];
   let n = m.nodes.get(id);
@@ -1142,11 +1144,18 @@ function addHereButton(m, spot, label = '+ Add item') {
 /** A loose space: a dashed area holding containers (boxes, freezing cylinders…) and loose items. */
 function spaceView(m, sp) {
   const list = m.loose.filter(i => i.node_id === sp.id);
-  const bins = kidsOf(m, sp.id).filter(k => k.level === 'bin');
+  const bins = kidsOf(m, sp.id).filter(isContainer);
   const span = sp.span || 1;
   return h('div', null,
     h('div', { class: 'space-frame', style: { maxWidth: `${Math.min((bins.length ? 420 : 240) + 110 * span, 680)}px` } },
       bins.length ? h('div', { class: 'bins', 'data-drop-parent': sp.id, 'data-accepts': 'space' }, bins.map(b => {
+        if (b.level === 'box') {
+          const n = (m.byBox.get(b.id) || []).length, cap = b.grid_rows * b.grid_cols;
+          return h('div', { class: 'bin-card', 'data-href': nodeHref(m, b.id), 'data-drag': b.id, title: `Open ${nodeLabel(b)} · drag to reorder` },
+            h('div', { class: 'bin-head' }, h('span', { class: 'bin-kind' }, b.kind), h('b', null, nodeLabel(b)), h('span', { class: 'spacer' }),
+              h('span', { class: 'small faint' }, `${b.grid_rows}×${b.grid_cols} · ${n}/${cap}`), ownerBar(b)),
+            h('div', { class: 'bin-fill' }, h('i', { style: { width: `${cap ? Math.round(100 * n / cap) : 0}%` } })));
+        }
         const its = m.loose.filter(i => i.node_id === b.id);
         return h('div', { class: 'bin-card', 'data-href': nodeHref(m, b.id), 'data-drag': b.id, title: `Open ${nodeLabel(b)} · drag to reorder` },
           h('div', { class: 'bin-head' }, h('span', { class: 'bin-kind' }, b.kind || 'Container'), h('b', null, nodeLabel(b)), h('span', { class: 'spacer' }),
@@ -1170,19 +1179,39 @@ function binView(m, b) {
       list.map(it => itemCard(m, it)), addHereButton(m, b)),
     h('p', { class: 'small faint', style: { marginTop: '8px' } }, `${plural(list.length, 'item')} · in ${nodeLabel(m.nodes.get(b.parent_id))}`));
 }
+/** Rows / columns / position-label fields for a box grid. */
+function gridInputs(rows, cols, style) {
+  const s = h('select', { name: 'label_style', class: 'input' }, h('option', { value: 'grid' }, 'A1, A2, … (grid)'), h('option', { value: 'number' }, '1, 2, 3 … (numbered)'));
+  s.value = style || 'grid';
+  return h('div', { class: 'grid3' },
+    field('Rows', inp('grid_rows', rows, { type: 'number', min: 1, max: 26 })),
+    field('Columns', inp('grid_cols', cols, { type: 'number', min: 1, max: 26 })),
+    field('Position labels', s));
+}
 function addContainerDialog(m, sp) {
   const types = state.containerTypes || [];
   const err = h('p', { class: 'error' });
   const kind = h('select', { name: 'kind', class: 'input' }, types.map(t => h('option', { value: t.name }, t.name)));
+  const boxy = () => /box/i.test(kind.value);
+  const gridOn = h('input', { type: 'checkbox', name: 'has_grid' });
+  const gridFields = gridInputs(9, 9, 'grid');
+  let touched = false;
+  const sync = () => { if (!touched) gridOn.checked = boxy(); gridFields.hidden = !gridOn.checked; };
+  kind.addEventListener('change', sync);
+  gridOn.addEventListener('change', () => { touched = true; sync(); });
   const form = h('form', { class: 'stack' },
-    h('p', { class: 'small muted' }, `A container in ${nodeLabel(sp)} that holds loose items — e.g. a cardboard box or a freezing cylinder. New types can be added under Settings.`),
+    h('p', { class: 'small muted' }, `A container in ${nodeLabel(sp)} — e.g. a cardboard box or a freezing cylinder. New types can be added under Settings.`),
     h('div', { class: 'grid3' }, field('Type', kind), field('How many', inp('count', 1, { type: 'number', min: 1, max: 50 })),
-      field('Name', inp('name', '', { placeholder: 'optional — only for one' }))), err);
+      field('Name', inp('name', '', { placeholder: 'optional — only for one' }))),
+    h('label', { class: 'check' }, gridOn, ' Give it a grid of tube positions (like a box in a rack)'),
+    gridFields, err);
+  sync();
   const go = async () => {
     const v = formData(form);
     if (!v.kind) { err.textContent = 'Add a container type under Settings first.'; return; }
     const n = Math.max(1, +v.count || 1);
-    try { await api('POST', `/api/units/${m.unit.id}/nodes`, { parent_id: sp.id, level: 'bin', kind: v.kind, name: v.name, count: n }); close(); toast(n > 1 ? `Added ${n} ${v.kind.toLowerCase()}s` : `${v.kind} added`); refresh(); }
+    const grid = gridOn.checked ? { grid_rows: +v.grid_rows, grid_cols: +v.grid_cols, label_style: v.label_style } : null;
+    try { await api('POST', `/api/units/${m.unit.id}/nodes`, { parent_id: sp.id, level: 'bin', kind: v.kind, name: v.name, count: n, grid }); close(); toast(n > 1 ? `Added ${n} ${v.kind.toLowerCase()}s` : `${v.kind} added`); refresh(); }
     catch (x) { err.textContent = x.message; }
   };
   form.onsubmit = e => { e.preventDefault(); go(); };
@@ -1616,10 +1645,14 @@ function nodeSide(m, node) {
   const form = h('form', { class: 'stack' },
     field('Name', inp('name', node.name, { placeholder: `${LEVEL[node.level]} ${node.index + 1}` }), 'optional'),
     field('Assigned to', ownerSelect(node.owner_id, node.is_common, inhLabel)),
-    node.level === 'bin' ? field('Type', (() => { const sel = h('select', { name: 'kind', class: 'input' },
+    isContainer(node) ? field('Type', (() => { const sel = h('select', { name: 'kind', class: 'input' },
       [...new Set([...(state.containerTypes || []).map(t => t.name), node.kind].filter(Boolean))].map(n => h('option', { value: n }, n))); sel.value = node.kind || ''; return sel; })()) : null,
     node.level === 'space' ? field(kindHere(m, node) === 'row' ? 'Height' : 'Width', inp('span', node.span || 1, { type: 'number', min: 1, max: 30 }),
       `how many ${spanWord(m, node.parent_id ? m.nodes.get(node.parent_id).level : null, 2)} it takes up`) : null,
+    isContainer(node) ? h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'has_grid', checked: node.level === 'box',
+      onchange: e => { const el = e.target.closest('form').querySelector('.grid-fields'); if (el) el.hidden = !e.target.checked; } }),
+      ' Grid of tube positions', h('span', { class: 'hint' }, ' — only while it holds nothing')) : null,
+    node.level === 'bin' ? h('div', { class: 'grid-fields', hidden: true }, gridInputs(9, 9, 'grid')) : null,
     node.level === 'box' ? h('div', { class: 'grid2' },
       field('Rows', inp('grid_rows', node.grid_rows, { type: 'number', min: 1, max: 26 })),
       field('Columns', inp('grid_cols', node.grid_cols, { type: 'number', min: 1, max: 26 })),
@@ -1630,9 +1663,9 @@ function nodeSide(m, node) {
     e.preventDefault();
     const d = formData(form);
     const body = { name: d.name, notes: d.notes, ...ownerPayload(d.owner) };
-    if (node.level === 'box') Object.assign(body, { grid_rows: +d.grid_rows, grid_cols: +d.grid_cols, label_style: d.label_style });
+    if (isContainer(node)) { body.kind = d.kind; body.has_grid = d.has_grid; }
+    if ((node.level === 'box' || d.has_grid) && d.grid_rows) Object.assign(body, { grid_rows: +d.grid_rows, grid_cols: +d.grid_cols, label_style: d.label_style });
     if (node.level === 'space') body.span = +d.span || 1;
-    if (node.level === 'bin') body.kind = d.kind;
     if (await attempt(() => api('PUT', `/api/nodes/${node.id}`, body), 'Saved')) refresh();
   };
   const s = stats(m, node.id);
@@ -1647,7 +1680,7 @@ function nodeSide(m, node) {
       h('div', { class: 'row' },
         child ? h('button', { class: 'btn sm', onclick: () => addChildrenDialog(m, node) }, `+ Add ${levelPlural(child)}`) : null,
         ['shelf', 'rack', 'row'].includes(node.level) ? h('button', { class: 'btn sm', onclick: () => addSpaceDialog(m, node) }, '+ Add loose space') : null,
-        ['rack', 'row', 'box'].includes(node.level) ? h('button', { class: 'btn sm', onclick: () => convertNode(m, node) }, 'Replace with loose space') : null,
+        ['rack', 'row', 'box'].includes(node.level) && !isContainer(node) ? h('button', { class: 'btn sm', onclick: () => convertNode(m, node) }, 'Replace with loose space') : null,
         node.level === 'space' ? h('button', { class: 'btn sm', onclick: () => convertNode(m, node) }, `Replace with ${LEVEL[kindHere(m, node)].toLowerCase()}`) : null,
         node.level === 'space' ? mergeButtons(m, node) : null,
         node.level === 'space' ? h('button', { class: 'btn sm', onclick: () => addContainerDialog(m, node) }, '+ Add container') : null,
@@ -1773,10 +1806,12 @@ function addChildrenDialog(m, parent, defaultCount = 1) {
       const first = kidsOf(m, null).find(x => x.level === 'shelf');
       const spaces = first ? kidsOf(m, first.id).filter(x => x.level === 'space') : [];
       const ctype = h('select', { name: 'container_type', class: 'input' }, (state.containerTypes || []).map(t => h('option', { value: t.name }, t.name)));
-      return h('div', { class: 'grid3' },
+      return [h('div', { class: 'grid3' },
         field('Loose-space sections / shelf', inp('sections', spaces.length, { type: 'number', min: 0, max: 20 })),
         field('Containers in each', inp('containers', 0, { type: 'number', min: 0, max: 50 })),
-        field('Container type', ctype));
+        field('Container type', ctype)),
+        h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'container_grid', checked: /box/i.test(ctype.value || '') }),
+          ' Give the containers a grid of tube positions (box size above)')];
     })() : null,
     err);
   const go = async () => {
@@ -1784,6 +1819,7 @@ function addChildrenDialog(m, parent, defaultCount = 1) {
     const layout = {};
     for (const k of ['racks', 'rows', 'boxes', 'grid_rows', 'grid_cols', 'sections', 'containers']) if (v[k] !== undefined) layout[k] = +v[k];
     if (v.container_type) layout.container_type = v.container_type;
+    layout.container_grid = !!v.container_grid;
     layout.label_style = v.label_style;
     try {
       await api('POST', `/api/units/${m.unit.id}/nodes`, { parent_id: parent ? parent.id : null, count: +v.count, layout });
@@ -1960,6 +1996,11 @@ async function viewUnitForm(uid) {
         num('sections', `Loose-space sections ${tank ? 'in the tank' : 'per shelf'}`, 1, 20),
         num('containers', 'Containers in each', 0, 50, 0),
         field('Container type', ctype)) : null,
+      layoutMode !== 'racks' ? h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'container_grid',
+        checked: d.container_grid ?? /box/i.test(d.container_type || ctype.value || ''),
+        onchange: () => { layoutTouched = true; drawLayout({ ...readLayout(true) }); drawPreview(); } }),
+        ' Give the containers a grid of tube positions', h('span', { class: 'hint' }, layoutMode === 'loose' ? ' — size below' : ' — same size as the rack boxes')) : null,
+      layoutMode === 'loose' && d.container_grid !== false && (d.container_grid || /box/i.test(d.container_type || ctype.value || '')) ? gridFields(d) : null,
       h('p', { class: 'small muted' }, layoutMode === 'racks'
         ? 'Every shelf starts the same — you can add, remove, rename or resize shelves, racks, rows and boxes afterwards.'
         : 'A loose-space section holds loose items, optionally inside containers (boxes, freezing cylinders, bags…). You can split, merge, resize or add sections and containers afterwards.')));
@@ -1980,6 +2021,8 @@ async function viewUnitForm(uid) {
     if (v.sections !== undefined) out.sections = +v.sections || 0;
     if (v.containers !== undefined) out.containers = +v.containers || 0;
     if (v.container_type) out.container_type = v.container_type;
+    if (v.container_grid !== undefined) out.container_grid = !!v.container_grid;
+    out.mode = layoutMode;
     if (raw) return out;
     // Fields that don't apply to the chosen mode count as zero.
     if (layoutMode === 'loose') { out.racks = 0; out.rows = 0; out.boxes = 0; }

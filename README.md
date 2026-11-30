@@ -35,6 +35,9 @@ under **Settings › People**, with a temporary password. Sign out from the top 
   straight into the space). Each container has its own page (name, type, owner,
   items, move to another loose space). Container types are an editable list under
   Settings › Container types; renaming a type renames it on every container.
+  A container can also have a grid of tube positions (9×9 by default, ticked
+  automatically for Box types), so it works like a box in a rack: select, paste and
+  bulk edit positions. The grid can be added or removed on its page while it's empty.
 - **Arranged tanks**: in a tank whose racks sit in fixed compartment slots,
   dragging a rack onto another rack swaps them, and dragging it onto an empty slot
   moves it there. The rack page has a matching Slot picker.

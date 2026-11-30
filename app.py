@@ -41,6 +41,18 @@ LEVELS = ("shelf", "rack", "row", "box")          # freezers and fridges
 CHAINS = {"ln2": ("rack", "box")}
 
 
+def _is_container(n):
+    """A container in a loose space: a plain one (level 'bin'), or a box there with a position grid."""
+    return n["level"] == "bin" or (n["level"] == "box" and bool(n.get("kind")))
+
+
+def _container_label(conn, nid):
+    """'Freezing cylinder 2' — a container's label as shown on the diagram."""
+    n = one(conn.execute("SELECT unit_id FROM nodes WHERE id = ?", (nid,)))
+    tree = Tree(conn, n["unit_id"])
+    return tree.label(tree.nodes[nid])
+
+
 def chain_for(unit_type):
     return CHAINS.get(unit_type, LEVELS)
 LEVEL_LABEL = {"shelf": "Shelf", "rack": "Rack", "row": "Row", "box": "Box", "space": "Loose space", "bin": "Container"}
@@ -48,7 +60,7 @@ SHELF_CHILDREN = ("rack", "space")   # things that sit side by side on a shelf
 MAX_SPAN = 30
 
 # Bump when the API changes, so an already-open page can tell the server needs a restart.
-API_VERSION = 17
+API_VERSION = 18
 LAYOUT_KEYS = {"shelf": "shelves", "rack": "racks", "row": "rows", "box": "boxes"}
 LAYOUT_MAX = {"shelves": 30, "racks": 30, "rows": 40, "boxes": 40}
 MAX_BOXES_PER_UNIT = 6000
@@ -202,7 +214,8 @@ class Tree:
         for n in nodes:
             # Number per level, so "Rack 3" ignores loose spaces sitting between racks.
             # (containers are numbered per type: "Box 1", "Freezing cylinder 1")
-            groups[(n["unit_id"], n["parent_id"], n["level"], n.get("kind") if n["level"] == "bin" else None)].append(n)
+            # (a box with a grid in a loose space counts as a container of its type)
+            groups[(n["unit_id"], n["parent_id"], *(("bin", n["kind"]) if _is_container(n) else (n["level"], None)))].append(n)
         for g in groups.values():
             g.sort(key=lambda n: (n["position"], n["id"]))
             for i, n in enumerate(g):
@@ -211,7 +224,7 @@ class Tree:
     def label(self, n):
         if n["name"]:
             return n["name"]
-        if n["level"] == "bin":   # containers are named by type: "Freezing cylinder 2"
+        if _is_container(n):   # containers are named by type: "Freezing cylinder 2"
             return f"{n.get('kind') or 'Container'} {n['index'] + 1}"
         return f"{LEVEL_LABEL[n['level']]} {n['index'] + 1}"
 
@@ -291,6 +304,7 @@ def clean_layout(layout, from_level, chain=LEVELS):
     out["sections"] = as_int(layout.get("sections") or 0, "Loose-space sections", 0, 20)
     out["containers"] = as_int(layout.get("containers") or 0, "Containers per section", 0, 50)
     out["container_type"] = text(layout, "container_type", 60)
+    out["container_grid"] = bool(layout.get("container_grid"))     # those containers get tube positions
     require(not out["containers"] or out["container_type"], "Pick a container type")
     for lvl in chain[start:]:
         key = LAYOUT_KEYS[lvl]
@@ -315,8 +329,13 @@ def add_sections(conn, unit_id, holder_ids, layout):
             sp = conn.execute("INSERT INTO nodes (unit_id, parent_id, level, position, span) VALUES (?,?, 'space', ?, 1)",
                               (unit_id, hid, pos)).lastrowid
             for k in range(layout.get("containers") or 0):
-                conn.execute("INSERT INTO nodes (unit_id, parent_id, level, position, kind) VALUES (?,?, 'bin', ?, ?)",
-                             (unit_id, sp, k, layout["container_type"]))
+                if layout.get("container_grid"):
+                    conn.execute("INSERT INTO nodes (unit_id, parent_id, level, position, kind, grid_rows, grid_cols, label_style)"
+                                 " VALUES (?,?, 'box', ?, ?, ?, ?, ?)",
+                                 (unit_id, sp, k, layout["container_type"], layout["grid_rows"], layout["grid_cols"], layout["label_style"]))
+                else:
+                    conn.execute("INSERT INTO nodes (unit_id, parent_id, level, position, kind) VALUES (?,?, 'bin', ?, ?)",
+                                 (unit_id, sp, k, layout["container_type"]))
 
 
 def build_nodes(conn, unit_id, parent_id, level, count, layout, start_pos=0, chain=LEVELS):
@@ -553,7 +572,7 @@ def _color(b):
 @route("GET", "/api/container-types")
 def list_container_types(ctx):
     return rows(ctx["conn"].execute("""
-        SELECT t.*, (SELECT COUNT(*) FROM nodes n WHERE n.level = 'bin' AND n.kind = t.name) AS used
+        SELECT t.*, (SELECT COUNT(*) FROM nodes n WHERE n.kind = t.name) AS used
         FROM container_types t ORDER BY sort, name COLLATE NOCASE"""))
 
 
@@ -580,7 +599,7 @@ def rename_container_type(ctx):
     dup = conn.execute("SELECT 1 FROM container_types WHERE name = ? AND id != ?", (name, tid)).fetchone()
     require(not dup, "That type already exists")
     conn.execute("UPDATE container_types SET name = ? WHERE id = ?", (name, tid))
-    conn.execute("UPDATE nodes SET kind = ? WHERE level = 'bin' AND kind = ?", (name, old["name"]))   # containers follow
+    conn.execute("UPDATE nodes SET kind = ? WHERE kind = ?", (name, old["name"]))   # containers follow
     conn.commit()
     return {"ok": True}
 
@@ -591,7 +610,7 @@ def delete_container_type(ctx):
     tid = as_int(ctx["params"]["id"], "id")
     t = one(conn.execute("SELECT * FROM container_types WHERE id = ?", (tid,)))
     require(t, "Not found", 404)
-    n = conn.execute("SELECT COUNT(*) FROM nodes WHERE level = 'bin' AND kind = ?", (t["name"],)).fetchone()[0]
+    n = conn.execute("SELECT COUNT(*) FROM nodes WHERE kind = ?", (t["name"],)).fetchone()[0]
     require(n == 0, f"{n} container(s) are this type — change them first.", 409)
     conn.execute("DELETE FROM container_types WHERE id = ?", (tid,))
     conn.commit()
@@ -911,12 +930,23 @@ def add_nodes(ctx):
         require(kind, "Pick a container type")
         count = as_int(b.get("count") or 1, "Number of containers", 1, 50)
         name = text(b, "name", 80) if count == 1 else None      # several at once are numbered: Box 1, Box 2…
+        grid = b.get("grid")
+        if grid:      # a box with tube positions, like the boxes in a rack
+            require(isinstance(grid, dict), "Bad grid")
+            gr = as_int(grid.get("grid_rows") or 9, "Rows", 1, MAX_GRID, False)
+            gc = as_int(grid.get("grid_cols") or 9, "Columns", 1, MAX_GRID, False)
+            style = "number" if grid.get("label_style") == "number" else "grid"
         ids = []
         for _ in range(count):
-            ids.append(conn.execute("INSERT INTO nodes (unit_id, parent_id, level, position, kind, name) VALUES (?,?,?,?,?,?)",
-                                    (uid, parent_id, "bin", _next_pos(conn, uid, parent_id), kind, name)).lastrowid)
+            if grid:
+                ids.append(conn.execute("INSERT INTO nodes (unit_id, parent_id, level, position, kind, name, grid_rows, grid_cols, label_style)"
+                                        " VALUES (?,?,?,?,?,?,?,?,?)",
+                                        (uid, parent_id, "box", _next_pos(conn, uid, parent_id), kind, name, gr, gc, style)).lastrowid)
+            else:
+                ids.append(conn.execute("INSERT INTO nodes (unit_id, parent_id, level, position, kind, name) VALUES (?,?,?,?,?,?)",
+                                        (uid, parent_id, "bin", _next_pos(conn, uid, parent_id), kind, name)).lastrowid)
         log(ctx, "node.add", (f"Added {count} {kind.lower()}s" if count > 1 else f"Added a {kind.lower()}")
-            + (f" “{name}”" if name else ""), unit_id=uid)
+            + (f" “{name}”" if name else "") + (f" with a {gr}×{gc} grid" if grid else ""), unit_id=uid)
         conn.commit()
         return {"ids": ids}
     if b.get("level") == "space":
@@ -973,12 +1003,20 @@ def update_node(ctx):
         sets["notes"] = text(b, "notes", 2000)
     if "owner_id" in b or "is_common" in b:
         sets["owner_id"], sets["is_common"] = owner_fields(conn, b)
-    if n["level"] == "bin" and "kind" in b:
+    if _is_container(n) and "kind" in b:
         sets["kind"] = text(b, "kind", 60)
         require(sets["kind"], "Pick a container type")
+    if _is_container(n) and "has_grid" in b and bool(b["has_grid"]) != (n["level"] == "box"):
+        held = _stored_under(conn, nid)
+        require(held == 0, f"It still holds {held} item(s) — move or remove them first, then change the grid.", 409)
+        if b["has_grid"]:
+            n = dict(n, level="box", grid_rows=n["grid_rows"] or 9, grid_cols=n["grid_cols"] or 9, label_style=n["label_style"] or "grid")
+            sets.update(level="box", grid_rows=n["grid_rows"], grid_cols=n["grid_cols"], label_style=n["label_style"])
+        else:
+            sets.update(level="bin", grid_rows=None, grid_cols=None)
     if n["level"] == "space" and "span" in b:
         sets["span"] = as_int(b["span"], "Width", 1, MAX_SPAN, False)
-    if n["level"] == "box":
+    if n["level"] == "box" and sets.get("level") != "bin":
         if "grid_rows" in b or "grid_cols" in b:
             gr = as_int(b.get("grid_rows", n["grid_rows"]), "Rows", 1, MAX_GRID, False)
             gc = as_int(b.get("grid_cols", n["grid_cols"]), "Columns", 1, MAX_GRID, False)
@@ -991,8 +1029,14 @@ def update_node(ctx):
     if sets:
         conn.execute(f"UPDATE nodes SET {', '.join(k + ' = ?' for k in sets)} WHERE id = ?",
                      (*sets.values(), nid))
-        log(ctx, "node.edit", f"Edited {LEVEL_LABEL[n['level']].lower()} {sets.get('name') or n['name'] or ''}".strip(),
-            unit_id=n["unit_id"])
+        what = f"{LEVEL_LABEL[n['level']].lower()} {sets.get('name') or n['name'] or ''}".strip()
+        if "level" in sets:      # a container in a loose space gained or lost its tube positions
+            what = _container_label(conn, nid)
+            summary = (f"Gave {what} a {sets.get('grid_rows', n['grid_rows'])}×{sets.get('grid_cols', n['grid_cols'])} grid of positions" if sets["level"] == "box"
+                       else f"Removed the grid of positions from {what}")
+        else:
+            summary = f"Edited {what}"
+        log(ctx, "node.edit", summary, unit_id=n["unit_id"])
     conn.commit()
     return {"ok": True}
 
